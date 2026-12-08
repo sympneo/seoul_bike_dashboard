@@ -1,5 +1,4 @@
 # /// script
-# requires-python = ">=3.13"
 # dependencies = [
 #     "altair==6.3.0",
 #     "marimo>=0.26.1",
@@ -602,6 +601,11 @@ def _(mo):
     effect_group = mo.ui.dropdown(
         options=["Time of day", "Weather", "Season & day"], value="Time of day", label="Show effects of"
     )
+    weather_variable = mo.ui.dropdown(
+        options=["Temperature", "Humidity", "Wind", "Visibility", "Sunshine", "Rain", "Snow"],
+        value="Temperature",
+        label="Weather variable",
+    )
     compare_group = mo.ui.dropdown(
         options=["Time of day", "Weather", "Season & day"], value="Weather", label="Compare effects of"
     )
@@ -618,6 +622,7 @@ def _(mo):
         plan_hour,
         plan_season,
         residual_group,
+        weather_variable,
     )
 
 
@@ -723,7 +728,18 @@ def _(
 
 
 @app.cell
-def _(alt, effect_group, effect_sizes, mo, nb_percent, pd):
+def _(
+    alt,
+    df_clean,
+    effect_group,
+    effect_sizes,
+    misses,
+    mo,
+    nb_percent,
+    np,
+    pd,
+    weather_variable,
+):
     ## partially written with AI
     _effects = effect_sizes[(effect_sizes["model"] == "Negative binomial") & (effect_sizes["group"] == effect_group.value)]
     if effect_group.value == "Time of day":
@@ -758,9 +774,83 @@ def _(alt, effect_group, effect_sizes, mo, nb_percent, pd):
             f"Effect on hourly rentals · {effect_group.value}",
             subtitle=f"Negative binomial · dot: estimate · line: 95% interval · {_reference[effect_group.value]}",
         ),
-        width=460,
+        width=380,
         height=max(150, 18 * len(_effects)),
     )
+
+    # real vs predicted average rentals for the same hours
+    _classes = {
+        "Temperature": ("Temperature(°C)", [-np.inf, 0, 10, 20, 30, np.inf], ["up to 0 °C", "0–10 °C", "10–20 °C", "20–30 °C", "over 30 °C"]),
+        "Humidity": ("Humidity(%)", [-np.inf, 40, 55, 70, 85, np.inf], ["up to 40 %", "40–55 %", "55–70 %", "70–85 %", "over 85 %"]),
+        "Wind": ("Wind speed (m/s)", [-np.inf, 1, 2, 3, 4, np.inf], ["up to 1 m/s", "1–2 m/s", "2–3 m/s", "3–4 m/s", "over 4 m/s"]),
+        "Visibility": ("Visibility (10m)", [-np.inf, 500, 1000, 1500, 1999, np.inf], ["up to 5 km", "5–10 km", "10–15 km", "15–20 km", "20 km (clear)"]),
+        "Sunshine": ("Solar Radiation (MJ/m2)", [-np.inf, 0, 0.5, 1, 2, np.inf], ["none", "up to 0.5 MJ/m²", "0.5–1 MJ/m²", "1–2 MJ/m²", "over 2 MJ/m²"]),
+        "Rain": ("Rainfall(mm)", [-np.inf, 0, 0.5, 2, 5, np.inf], ["none", "up to 0.5 mm", "0.5–2 mm", "2–5 mm", "over 5 mm"]),
+        "Snow": ("Snowfall (cm)", [-np.inf, 0, 0.5, 1, 3, np.inf], ["none", "up to 0.5 cm", "0.5–1 cm", "1–3 cm", "over 3 cm"]),
+    }
+    _mean = {"actual": ("actual", "mean"), "expected": ("expected", "mean"), "hours": ("actual", "size")}
+    if effect_group.value == "Time of day":
+        _fit = (
+            misses[misses["Type of day"] != "Public holiday"]
+            .groupby(["Type of day", "Hour of day"])
+            .agg(**_mean)
+            .reset_index()
+            .rename(columns={"Type of day": "panel", "Hour of day": "group"})
+        )
+        _fit["group"] = _fit["group"].astype(str) + ":00"
+        _fit_order = [f"{hour}:00" for hour in range(24)]
+        _fit_note = "public holidays not shown"
+    elif effect_group.value == "Weather":
+        _column, _bins, _labels = _classes[weather_variable.value]
+        _fit = (
+            misses.assign(group=pd.cut(df_clean[_column], _bins, labels=_labels), panel=weather_variable.value)
+            .groupby(["panel", "group"], observed=True)
+            .agg(**_mean)
+            .reset_index()
+        )
+        _fit_order = _labels
+        _fit_note = "grouped in classes"
+    else:
+        _fit = pd.concat([
+            misses.groupby("Season").agg(**_mean).reset_index().rename(columns={"Season": "group"}).assign(panel="Season"),
+            misses.groupby("Type of day").agg(**_mean).reset_index().rename(columns={"Type of day": "group"}).assign(panel="Type of day"),
+        ])
+        _fit_order = ["Autumn", "Spring", "Summer", "Winter", "Weekday", "Weekend", "Public holiday"]
+        _fit_note = "all hours"
+    _fit["group"] = _fit["group"].astype(str)
+    _fit["gap"] = (_fit["expected"] / _fit["actual"] - 1) * 100
+
+    _fit_base = alt.Chart().encode(y=alt.Y("group:N", sort=_fit_order, title=None))
+    _fit_tooltip = [
+        alt.Tooltip("group:N", title="Hours"),
+        alt.Tooltip("actual:Q", title="Real", format=",.0f"),
+        alt.Tooltip("expected:Q", title="Predicted", format=",.0f"),
+        alt.Tooltip("gap:Q", title="Predicted vs real in %", format="+.0f"),
+        alt.Tooltip("hours:Q", title="Number of hours"),
+    ]
+    _gap = _fit_base.mark_rule(color="lightgray", strokeWidth=3).encode(
+        x=alt.X("actual:Q", title="Average rentals per hour"), x2="expected:Q"
+    )
+    _real = _fit_base.mark_circle(size=60, opacity=1, color="gray").encode(x="actual:Q", tooltip=_fit_tooltip)
+    _predicted = _fit_base.mark_circle(size=60, opacity=1, color="#5e3c99").encode(x="expected:Q", tooltip=_fit_tooltip)
+    _panels = _fit["panel"].nunique()
+    _fit_chart = (
+        alt.layer(_gap, _real, _predicted, data=_fit)
+        .properties(width=260 // _panels, height=max(150, 18 * _fit.groupby("panel").size().max()))
+        .facet(column=alt.Column("panel:N", title=None, sort=list(dict.fromkeys(_fit["panel"]))))
+        .resolve_scale(y="independent")
+        .properties(
+            title=alt.Title(
+                "Real vs predicted rentals",
+                subtitle=f"Average per hour · gray: real · purple: predicted · {_fit_note}",
+            )
+        )
+    )
+
+    # weekday and weekend mornings, hot hours and drizzle for the text
+    _morning = misses[misses["Hour of day"] == 8].groupby("Type of day")[["actual", "expected"]].mean()
+    _hot = misses[df_clean["Temperature(°C)"] > 30][["actual", "expected"]].mean()
+    _drizzle = misses[df_clean["Rainfall(mm)"].between(0.01, 0.5)][["actual", "expected"]].mean()
 
     # peaks for the text
     _hours = nb_percent.filter(like="Hour_")
@@ -774,10 +864,12 @@ def _(alt, effect_group, effect_sizes, mo, nb_percent, pd):
             - **Time of day** matters most: at **{_peak.removeprefix("Hour_")}:00** about **{_hours[_peak]:+.0f}%** rentals compared with midnight, at **{_low.removeprefix("Hour_")}:00** **{_hours[_low]:+.0f}%**.
             - **Weather:** **{nb_percent["Temperature(°C)"]:+.1f}%** per extra °C, **{nb_percent["Rainfall(mm)"]:+.0f}%** per mm of rain, **{nb_percent["Humidity(%)"]:+.0f}%** per 10 points more humidity.
             - **Season and day:** winter **{nb_percent["Seasons_Winter"]:+.0f}%** compared with autumn, weekend **{nb_percent["Weekend"]:+.0f}%** compared with weekdays, public holidays **{nb_percent["Holiday_No Holiday"]:+.0f}%** compared with normal days.
+
+            **Right:** real and predicted average rentals for the same hours. The farther apart the dots, the worse the model hits. Hour, season and type of day are in the model, so taken alone their averages match almost by design. Split by weekday and weekend, the misses show: at 8:00 on weekends the model predicts **{_morning.loc["Weekend", "expected"]:,.0f}** rentals, there are **{_morning.loc["Weekend", "actual"]:,.0f}**; on weekdays **{_morning.loc["Weekday", "expected"]:,.0f}** vs **{_morning.loc["Weekday", "actual"]:,.0f}**. With the weather it overshoots at the edges: above 30 °C it predicts **{_hot["expected"]:,.0f}** rentals, there are **{_hot["actual"]:,.0f}**; with up to 0.5 mm of rain **{_drizzle["expected"]:,.0f}** vs **{_drizzle["actual"]:,.0f}**.
             """
         ),
-        effect_group,
-        _chart,
+        mo.hstack([effect_group, weather_variable], justify="start", gap=2) if effect_group.value == "Weather" else effect_group,
+        mo.hstack([_chart, _fit_chart], justify="start", gap=2, align="start"),
     ])
     return (drivers_view,)
 
